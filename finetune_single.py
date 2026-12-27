@@ -19,7 +19,7 @@ import torch
 import torch.nn as nn
 import torch.optim as optim
 import matplotlib.pyplot as plt
-from torch_geometric.loader import DataLoader as GeoDataLoader
+from torch.utils.data import DataLoader
 from rdkit.Chem.Scaffolds import MurckoScaffold
 from sklearn.metrics import roc_auc_score
 import warnings
@@ -45,7 +45,7 @@ LR_FACTOR = 0.5       # default LR decay factor
 # -------------------------------------------------------------------------
 # Project-specific imports
 # -------------------------------------------------------------------------
-from model.getdata import smiles2graph
+from model.packed import collate_graphs, graph_rows
 from model.fusion import make_fusion, FusionFineTuneModel
 from model.checkpoints import load_encoders, encoder_output_dim
 
@@ -122,7 +122,7 @@ def scaffold_split(
 # -------------------------------------------------------------------------
 class MoleculeListDataset(torch.utils.data.Dataset):
     """
-    Simple Dataset wrapper that stores a list of PyG Data objects.
+    Indexable subset of rows backed by one graph store.
 
     It also supports indexing by a list / numpy array of indices, which can
     be convenient for creating scaffold-based subsets.
@@ -142,43 +142,8 @@ class MoleculeListDataset(torch.utils.data.Dataset):
         return self._data[idx]
 
 
-def load_data(
-    csv_path: str,
-    label_col: str,
-    batch_size: int = 32,
-    val_split: float = 0.1,
-    test_split: float = 0.2,
-    seed: int = 42,
-    task_type: str = "classification",
-):
-    """
-    Load a CSV file and construct train/val/test loaders with scaffold split.
-
-    The CSV file is expected to contain:
-        - a 'smiles' column with molecular SMILES
-        - a label column (specified by `label_col`)
-
-    Parameters
-    ----------
-    csv_path : str
-        Path to the dataset CSV.
-    label_col : str
-        Name of the label column in the CSV.
-    batch_size : int
-    val_split : float
-    test_split : float
-    seed : int
-    task_type : {'classification', 'regression'}
-        Determines how labels are processed. For classification, labels are
-        binarized if more than 2 unique values are present.
-
-    Returns
-    -------
-    train_loader, val_loader, test_loader : DataLoader
-        Torch Geometric DataLoaders for each split.
-    smiles_list : list of str
-        Original SMILES list (useful for debugging / logging).
-    """
+def prepare_data(csv_path, label_col, task_type, use_global_features=False):
+    """Featurize once per dataset. Each run gets a separate seeded scaffold split."""
     if not os.path.exists(csv_path):
         raise FileNotFoundError(f"CSV file not found: {csv_path}")
 
@@ -200,9 +165,11 @@ def load_data(
             # Users can customize according to their dataset.
             y = (y > 0.5).astype(np.float32)
 
-    data_list = smiles2graph(smiles_list, y=y)
-    base_dataset = MoleculeListDataset(data_list)
+    data_list = graph_rows(smiles_list, device, labels=y, globals_on=use_global_features)
+    return MoleculeListDataset(data_list), smiles_list
 
+
+def make_loaders(base_dataset, smiles_list, batch_size, val_split, test_split, seed):
     tr_idx, vl_idx, te_idx = scaffold_split(smiles_list, val_split, test_split, seed)
 
     def subset(ds, idx):
@@ -215,11 +182,11 @@ def load_data(
     val_ds = subset(base_dataset, vl_idx)
     test_ds = subset(base_dataset, te_idx)
 
-    train_loader = GeoDataLoader(train_ds, batch_size=batch_size, shuffle=True)
-    val_loader = GeoDataLoader(val_ds, batch_size=batch_size, shuffle=False)
-    test_loader = GeoDataLoader(test_ds, batch_size=batch_size, shuffle=False)
+    train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True, collate_fn=collate_graphs)
+    val_loader = DataLoader(val_ds, batch_size=batch_size, shuffle=False, collate_fn=collate_graphs)
+    test_loader = DataLoader(test_ds, batch_size=batch_size, shuffle=False, collate_fn=collate_graphs)
 
-    return train_loader, val_loader, test_loader, smiles_list
+    return train_loader, val_loader, test_loader
 
 
 # -------------------------------------------------------------------------
@@ -240,53 +207,6 @@ def get_finetune_model(sample, dropout, ckpt_paths, fusion_type="static", use_gl
 # -------------------------------------------------------------------------
 # Helper functions for handling fusion outputs
 # -------------------------------------------------------------------------
-def _maybe_flatten_for_concat(model, embs: torch.Tensor) -> torch.Tensor:
-    """
-    If the fusion method is 'concat', flatten encoder dimension into feature dimension.
-    Otherwise, return the embeddings as-is.
-
-    Parameters
-    ----------
-    model : FusionFineTuneModel
-        The fine-tuning model, which may have attribute 'fusion_method'.
-    embs : torch.Tensor
-        Tensor of shape [batch_size, num_encoders, emb_dim].
-
-    Returns
-    -------
-    torch.Tensor
-        Either the same shape (if not concat), or [batch_size, num_encoders * emb_dim].
-    """
-    if getattr(model, "fusion_method", None) == "concat":
-        return embs.view(embs.size(0), -1)
-    return embs
-
-
-def _get_global_features(batch, embs_device):
-    """
-    Extract optional global features from a batch, if present.
-    They are moved to the same device as the embeddings.
-
-    Parameters
-    ----------
-    batch : Data
-    embs_device : torch.device
-
-    Returns
-    -------
-    torch.Tensor or None
-    """
-    gfeat = getattr(batch, "global_features", None)
-    if gfeat is not None:
-        gfeat = gfeat.to(embs_device)
-        if gfeat.dim() == 1:
-            gfeat = gfeat.unsqueeze(0)
-    return gfeat
-
-
-# -------------------------------------------------------------------------
-# Training & evaluation (classification)
-# -------------------------------------------------------------------------
 def train_and_validate_classification(
     model,
     train_loader,
@@ -305,7 +225,8 @@ def train_and_validate_classification(
         Per-epoch validation ROC-AUC scores.
     """
     bce = nn.BCEWithLogitsLoss()
-    optimizer = optim.Adam(model.parameters(), lr=LEARNING_RATE, weight_decay=weight_decay)
+    optimizer = optim.Adam(model.parameters(), lr=LEARNING_RATE, weight_decay=weight_decay,
+                           fused=device.type == "cuda")
     scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
         optimizer, mode="max", factor=LR_FACTOR, patience=PATIENCE_LR
     )
@@ -319,22 +240,16 @@ def train_and_validate_classification(
         total_loss = 0.0
         for batch in train_loader:
             batch = batch.to(device)
-            embs = [encoder(batch) for encoder in model.encoders]
-            embs = torch.stack(embs, dim=1)  # [B, num_encoders, emb_dim]
-            embs = _maybe_flatten_for_concat(model, embs)
-            gfeat = _get_global_features(batch, embs.device)
-
-            out = model.fusion(embs, global_features=gfeat)
-            logits = out[0] if isinstance(out, tuple) else out
+            logits, _ = model(batch)
             label = batch.y.view(-1).float().to(device)
 
             loss = bce(logits, label)
-            optimizer.zero_grad()
+            optimizer.zero_grad(set_to_none=True)
             loss.backward()
             optimizer.step()
-            total_loss += loss.item()
+            total_loss += loss.detach()
 
-        avg_loss = total_loss / max(len(train_loader), 1)
+        avg_loss = float(total_loss) / max(len(train_loader), 1)
         train_losses.append(avg_loss)
 
         # --------- validation ---------
@@ -343,18 +258,12 @@ def train_and_validate_classification(
         with torch.no_grad():
             for batch in val_loader:
                 batch = batch.to(device)
-                embs = [encoder(batch) for encoder in model.encoders]
-                embs = torch.stack(embs, dim=1)
-                embs = _maybe_flatten_for_concat(model, embs)
-                gfeat = _get_global_features(batch, embs.device)
+                logits, _ = model(batch)
+                preds.append(logits)
+                labs.append(batch.y.view(-1))
 
-                out = model.fusion(embs, global_features=gfeat)
-                logits = out[0] if isinstance(out, tuple) else out
-                preds.append(logits.cpu())
-                labs.append(batch.y.view(-1).cpu())
-
-        preds = torch.cat(preds) if preds else torch.empty(0)
-        labs = torch.cat(labs) if labs else torch.empty(0)
+        preds = torch.cat(preds).cpu() if preds else torch.empty(0)
+        labs = torch.cat(labs).cpu() if labs else torch.empty(0)
 
         if preds.numel() == 0:
             auc = 0.5
@@ -401,18 +310,12 @@ def test_model_classification(model, test_loader) -> float:
     with torch.no_grad():
         for batch in test_loader:
             batch = batch.to(device)
-            embs = [encoder(batch) for encoder in model.encoders]
-            embs = torch.stack(embs, dim=1)
-            embs = _maybe_flatten_for_concat(model, embs)
-            gfeat = _get_global_features(batch, embs.device)
+            logits, _ = model(batch)
+            preds.append(logits)
+            labs.append(batch.y.view(-1))
 
-            out = model.fusion(embs, global_features=gfeat)
-            logits = out[0] if isinstance(out, tuple) else out
-            preds.append(logits.cpu())
-            labs.append(batch.y.view(-1).cpu())
-
-    preds = torch.cat(preds) if preds else torch.empty(0)
-    labs = torch.cat(labs) if labs else torch.empty(0)
+    preds = torch.cat(preds).cpu() if preds else torch.empty(0)
+    labs = torch.cat(labs).cpu() if labs else torch.empty(0)
 
     if preds.numel() == 0:
         return 0.5
@@ -445,7 +348,8 @@ def train_and_validate_regression(
     val_mses : list of float
         Per-epoch validation MSE values.
     """
-    optimizer = optim.Adam(model.parameters(), lr=LEARNING_RATE, weight_decay=weight_decay)
+    optimizer = optim.Adam(model.parameters(), lr=LEARNING_RATE, weight_decay=weight_decay,
+                           fused=device.type == "cuda")
     mse = nn.MSELoss()
     scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
         optimizer, mode="min", factor=LR_FACTOR, patience=PATIENCE_LR
@@ -462,22 +366,16 @@ def train_and_validate_regression(
         total_loss = 0.0
         for batch in train_loader:
             batch = batch.to(device)
-            embs = [encoder(batch) for encoder in model.encoders]
-            embs = torch.stack(embs, dim=1)
-            embs = _maybe_flatten_for_concat(model, embs)
-            gfeat = _get_global_features(batch, embs.device)
-
-            out = model.fusion(embs, global_features=gfeat)
-            pred = out[0] if isinstance(out, tuple) else out
+            pred, _ = model(batch)
             label = batch.y.view(-1).float().to(device)
 
             loss = mse(pred, label)
-            optimizer.zero_grad()
+            optimizer.zero_grad(set_to_none=True)
             loss.backward()
             optimizer.step()
-            total_loss += loss.item()
+            total_loss += loss.detach()
 
-        avg_loss = total_loss / max(len(train_loader), 1)
+        avg_loss = float(total_loss) / max(len(train_loader), 1)
         train_losses.append(avg_loss)
 
         # --------- validation ---------
@@ -486,18 +384,12 @@ def train_and_validate_regression(
             preds, labs = [], []
             for batch in val_loader:
                 batch = batch.to(device)
-                embs = [encoder(batch) for encoder in model.encoders]
-                embs = torch.stack(embs, dim=1)
-                embs = _maybe_flatten_for_concat(model, embs)
-                gfeat = _get_global_features(batch, embs.device)
+                pred, _ = model(batch)
+                preds.append(pred)
+                labs.append(batch.y.view(-1))
 
-                out = model.fusion(embs, global_features=gfeat)
-                pred = out[0] if isinstance(out, tuple) else out
-                preds.append(pred.cpu())
-                labs.append(batch.y.view(-1).cpu())
-
-            preds = torch.cat(preds) if preds else torch.empty(0)
-            labs = torch.cat(labs) if labs else torch.empty(0)
+            preds = torch.cat(preds).cpu() if preds else torch.empty(0)
+            labs = torch.cat(labs).cpu() if labs else torch.empty(0)
             mse_val = mse(preds, labs).item() if preds.numel() > 0 else float("inf")
 
         val_mses.append(mse_val)
@@ -537,18 +429,12 @@ def test_model_regression(model, test_loader) -> float:
         preds, labs = [], []
         for batch in test_loader:
             batch = batch.to(device)
-            embs = [encoder(batch) for encoder in model.encoders]
-            embs = torch.stack(embs, dim=1)
-            embs = _maybe_flatten_for_concat(model, embs)
-            gfeat = _get_global_features(batch, embs.device)
+            pred, _ = model(batch)
+            preds.append(pred)
+            labs.append(batch.y.view(-1))
 
-            out = model.fusion(embs, global_features=gfeat)
-            pred = out[0] if isinstance(out, tuple) else out
-            preds.append(pred.cpu())
-            labs.append(batch.y.view(-1).cpu())
-
-        preds = torch.cat(preds) if preds else torch.empty(0)
-        labs = torch.cat(labs) if labs else torch.empty(0)
+        preds = torch.cat(preds).cpu() if preds else torch.empty(0)
+        labs = torch.cat(labs).cpu() if labs else torch.empty(0)
 
         mse_val = mse(preds, labs).item() if preds.numel() > 0 else float("inf")
     rmse = float(np.sqrt(mse_val)) if mse_val < float("inf") else float("inf")
@@ -800,6 +686,8 @@ def main():
     base_dataset_name = os.path.splitext(os.path.basename(args.data_csv))[0]
     exp_tag = args.exp_name if args.exp_name else base_dataset_name
 
+    dataset, smiles_list = prepare_data(args.data_csv, args.label_col, args.task_type,
+                                        args.use_global_features)
     for run_id in range(args.runs):
         run_seed = args.seed + run_id
         print(f"\n===== Run {run_id + 1}/{args.runs} (seed={run_seed}) =====")
@@ -808,15 +696,8 @@ def main():
         torch.manual_seed(run_seed)
         np.random.seed(run_seed)
 
-        # Load data with scaffold split using this run's seed
-        train_loader, val_loader, test_loader, smiles_list = load_data(
-            csv_path=args.data_csv,
-            label_col=args.label_col,
-            batch_size=args.batch_size,
-            val_split=args.val_split,
-            test_split=args.test_split,
-            seed=run_seed,
-            task_type=args.task_type,
+        train_loader, val_loader, test_loader = make_loaders(
+            dataset, smiles_list, args.batch_size, args.val_split, args.test_split, run_seed
         )
 
         # Use the first training sample to infer feature dimensions for encoders

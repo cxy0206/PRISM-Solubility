@@ -15,6 +15,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from chemprop.models.mpn import MPN
+from model.packed import PackedBatch, encode_many
 
 try:
     from rdkit import Chem, DataStructs
@@ -317,13 +318,9 @@ class PRISMPriorEncoder(nn.Module):
         max_tau: float = 1e6,
     ) -> torch.Tensor:
         eye = torch.eye(distance.size(0), device=distance.device, dtype=torch.bool)
-        mask = torch.isfinite(distance) & (~eye)
-        values = distance[mask]
-
-        if values.numel() == 0:
-            tau = torch.tensor(float(scale), device=distance.device)
-        else:
-            tau = torch.median(values) * float(scale)
+        # Boolean indexing would synchronize CUDA to discover the result size.
+        values = distance.masked_fill(eye | ~torch.isfinite(distance), float("nan"))
+        tau = torch.nanmedian(values).nan_to_num(nan=1.0) * float(scale)
 
         return torch.clamp(tau, min=min_tau, max=max_tau)
 
@@ -460,7 +457,7 @@ class PRISMPriorEncoder(nn.Module):
         tau_value = self.tau if self.tau is not None else (0.1 if tau is None else float(tau))
         tau_phys_value = self.tau_physical if self.tau_physical is not None else tau_phys
 
-        targets, _ = self._soft_targets_from_distance(
+        targets, teacher_tau = self._soft_targets_from_distance(
             prior_distance,
             tau_phys=tau_phys_value,
             tau_phys_scale=tau_phys_scale,
@@ -468,6 +465,7 @@ class PRISMPriorEncoder(nn.Module):
             topk_ratio=topk_ratio,
         )
 
+        self.last_teacher_tau = teacher_tau.detach()
         z = F.normalize(z, dim=1)
         logits = (z @ z.t()) / max(float(tau_value), 1e-6)
 
@@ -508,6 +506,8 @@ class PRISMPriorEncoder(nn.Module):
         Return the graph-level encoder representation before the projection head.
         This is the representation reused by downstream fine-tuning scripts.
         """
+        if isinstance(data, PackedBatch):
+            return encode_many([self], data, amp=getattr(self, "amp", True))[:, 0]
         data_list = self._as_data_list(data)
         graph_embedding = self.mpn(prompt=False, batch=data_list)
 
@@ -559,6 +559,23 @@ class PRISMPriorEncoder(nn.Module):
         batch_size = int(z.size(0))
         if batch_size < 2:
             return self._zero_like_params()
+
+        if isinstance(batch, PackedBatch):
+            if batch.prior is None:
+                raise ValueError("Missing prior targets in pretraining batch.")
+            if self.property_index is None:
+                # Binary Morgan bits. Intersection counts are exact in FP32.
+                bits = batch.prior.float()
+                intersection = bits @ bits.T
+                sizes = bits.sum(dim=1)
+                union = sizes[:, None] + sizes[None, :] - intersection
+                distance = torch.where(union > 0, 1 - intersection / union.clamp_min(1), 0.)
+            else:
+                distance = self._descriptor_distance(batch.prior, standardize=standardize_props)
+            return self._alignment_loss_from_distance(
+                z, distance, tau=temperature, tau_phys=tau_phys,
+                tau_phys_scale=tau_phys_scale, topk=topk, topk_ratio=topk_ratio,
+            )
 
         if self.property_index is None:
             smiles_list = self._get_smiles_list(batch)

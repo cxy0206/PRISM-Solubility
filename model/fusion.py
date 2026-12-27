@@ -2,6 +2,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from model.packed import encode_many
+
 
 class StaticWeightedFusion(nn.Module):
     """
@@ -280,8 +282,7 @@ class FusionFineTuneModel(nn.Module):
         self.fusion_type = fusion_type
 
     def forward(self, data):
-        embs = [encoder(data) for encoder in self.encoders]
-        embs = torch.stack(embs, dim=1)  # [B, K, D]
+        embs = encode_many(self.encoders, data)
 
         global_features = getattr(data, "global_features", None)
 

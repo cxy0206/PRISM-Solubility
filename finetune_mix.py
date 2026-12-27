@@ -26,7 +26,7 @@ from torch.optim import Adam
 from torch.utils.data import DataLoader, Dataset, Subset
 from torch_geometric.data import Batch
 
-from model.getdata import smiles2graph
+from model.packed import graph_rows, collate_graphs
 from finetune_pair import TempPairMLP, _stack_encode, load_pretrained_encoders
 from model.fusion import make_fusion
 from model.checkpoints import encoder_output_dim
@@ -154,9 +154,7 @@ def load_mixture_dataframe(
         df[columns.x1] = df[columns.x1] / denom
         df[columns.x2] = df[columns.x2] / denom
 
-    # This flag is kept only for compatibility. smiles2graph usually handles
-    # conversion in the existing project; if invalid SMILES must be removed,
-    # do it in the preprocessing script to keep split files deterministic.
+    # Validate before creating splits so their row numbers remain deterministic.
     if drop_invalid_smiles:
         print("[Warning] drop_invalid_smiles=True is not implemented here; preprocess invalid SMILES upstream.")
 
@@ -233,9 +231,9 @@ def collate_mixture(batch: Sequence[Tuple[Any, ...]]):
         solvent2_smiles,
     ) = zip(*batch)
 
-    solute_batch = Batch.from_data_list(list(solute_graphs))
-    solvent1_batch = Batch.from_data_list(list(solvent1_graphs))
-    solvent2_batch = Batch.from_data_list(list(solvent2_graphs))
+    solute_batch = collate_graphs(solute_graphs)
+    solvent1_batch = collate_graphs(solvent1_graphs)
+    solvent2_batch = collate_graphs(solvent2_graphs)
 
     temps_t = torch.tensor(temps, dtype=torch.float32).view(-1, 1)
     labels_t = torch.tensor(labels, dtype=torch.float32).view(-1, 1)
@@ -256,7 +254,8 @@ def collate_mixture(batch: Sequence[Tuple[Any, ...]]):
     )
 
 
-def build_mixture_dataset(csv_path: str, columns: MixColumns, normalize_composition: bool = True) -> MixtureDataset:
+def build_mixture_dataset(csv_path: str, columns: MixColumns, normalize_composition: bool = True,
+                          graph_device="cpu", use_global_features=False) -> MixtureDataset:
     df = load_mixture_dataframe(csv_path, columns, normalize_composition=normalize_composition)
 
     solute_smiles = df[columns.solute].astype(str).tolist()
@@ -267,10 +266,9 @@ def build_mixture_dataset(csv_path: str, columns: MixColumns, normalize_composit
     x1 = df[columns.x1].astype(float).to_numpy()
     x2 = df[columns.x2].astype(float).to_numpy()
 
-    # The existing project uses smiles2graph(smiles, y=..., properties=...).
-    solute_graphs = smiles2graph(solute_smiles, y=y, properties=temps)
-    solvent1_graphs = smiles2graph(solvent1_smiles, y=y, properties=temps)
-    solvent2_graphs = smiles2graph(solvent2_smiles, y=y, properties=temps)
+    solute_graphs = graph_rows(solute_smiles, graph_device, globals_on=use_global_features)
+    solvents = graph_rows(solvent1_smiles + solvent2_smiles, graph_device, globals_on=use_global_features)
+    solvent1_graphs, solvent2_graphs = solvents[:len(df)], solvents[len(df):]
 
     return MixtureDataset(
         solute_graphs=solute_graphs,
@@ -688,7 +686,7 @@ def evaluate_mix_model(
     save_predictions_path: Optional[str] = None,
 ) -> Dict[str, Any]:
     model.eval()
-    all_preds: List[np.ndarray] = []
+    all_preds: List[torch.Tensor] = []
     all_labels: List[np.ndarray] = []
     all_temps: List[np.ndarray] = []
     all_x1: List[np.ndarray] = []
@@ -713,13 +711,9 @@ def evaluate_mix_model(
             sol_b = sol_b.to(device)
             solv1_b = solv1_b.to(device)
             solv2_b = solv2_b.to(device)
-            temps = temps.to(device)
-            x1 = x1.to(device)
-            x2 = x2.to(device)
+            pred = model(sol_b, solv1_b, solv2_b, x1.to(device), x2.to(device), temps.to(device))
 
-            pred = model(sol_b, solv1_b, solv2_b, x1, x2, temps)
-
-            all_preds.append(pred.detach().cpu().numpy())
+            all_preds.append(pred.detach())
             all_labels.append(labels.numpy())
             all_temps.append(temps.detach().cpu().numpy())
             all_x1.append(x1.detach().cpu().numpy())
@@ -728,7 +722,7 @@ def evaluate_mix_model(
             all_s1_smiles.extend(solvent1_smiles)
             all_s2_smiles.extend(solvent2_smiles)
 
-    preds = np.concatenate(all_preds, axis=0).reshape(-1)
+    preds = torch.cat(all_preds, dim=0).cpu().numpy().reshape(-1)
     labels = np.concatenate(all_labels, axis=0).reshape(-1)
     temps = np.concatenate(all_temps, axis=0).reshape(-1)
     x1 = np.concatenate(all_x1, axis=0).reshape(-1)
@@ -813,7 +807,8 @@ def train_mix_model(
     if not trainable_params:
         raise RuntimeError("No trainable parameters. Check freeze flags.")
 
-    optimizer = Adam(trainable_params, lr=lr, weight_decay=weight_decay)
+    optimizer = Adam(trainable_params, lr=lr, weight_decay=weight_decay,
+                     fused=torch.device(device).type == "cuda")
     criterion = nn.MSELoss()
 
     train_losses: List[float] = []
@@ -854,10 +849,10 @@ def train_mix_model(
             loss.backward()
             optimizer.step()
 
-            running_loss += float(loss.item()) * labels.size(0)
+            running_loss += loss.detach() * labels.size(0)
             n_seen += labels.size(0)
 
-        train_mse = running_loss / max(1, n_seen)
+        train_mse = float(running_loss) / max(1, n_seen)
         train_losses.append(train_mse)
 
         val_eval = evaluate_mix_model(model, val_loader, device)
@@ -1083,7 +1078,10 @@ def run_repeated_experiments(args: argparse.Namespace) -> pd.DataFrame:
         temperature=args.temperature_col,
         label=args.label_col,
     )
-    dataset = build_mixture_dataset(args.mix_csv, columns, normalize_composition=not args.no_normalize_composition)
+    # Worker processes collate on the host. The default single process can use device storage.
+    dataset = build_mixture_dataset(args.mix_csv, columns, normalize_composition=not args.no_normalize_composition,
+                                    graph_device="cpu" if args.num_workers else device,
+                                    use_global_features=args.use_global_features)
 
     task_dirs = parse_list(args.task_dirs)
     encoder_ckpts = make_ckpt_paths_from_pretrain(args.pretrain_base_dir, task_dirs, args.encoder_ckpt_name)
@@ -1159,7 +1157,10 @@ def run_ablation(args: argparse.Namespace) -> pd.DataFrame:
         temperature=args.temperature_col,
         label=args.label_col,
     )
-    dataset = build_mixture_dataset(args.mix_csv, columns, normalize_composition=not args.no_normalize_composition)
+    # Worker processes collate on the host. The default single process can use device storage.
+    dataset = build_mixture_dataset(args.mix_csv, columns, normalize_composition=not args.no_normalize_composition,
+                                    graph_device="cpu" if args.num_workers else device,
+                                    use_global_features=args.use_global_features)
 
     task_dirs = parse_list(args.task_dirs)
     all_encoder_ckpts = make_ckpt_paths_from_pretrain(args.pretrain_base_dir, task_dirs, args.encoder_ckpt_name)

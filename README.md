@@ -1,5 +1,7 @@
 # PRISM
 
+**This repository provides the high-performance implementation of PRISM.** To request the original implementation, please contact the corresponding authors of the PRISM paper.
+
 PRISM is a molecular representation learning framework for molecular property prediction and solubility generalization. It uses chemical descriptors and molecular fingerprints to define complementary notions of molecular similarity, and pretrains separate graph encoders to preserve these relations through neighborhood-distribution alignment. The pretrained representations are combined during downstream learning.
 
 The framework uses four prior spaces: **SMR_VSA**, **SlogP_VSA**, **PEOE_VSA**, and **Morgan fingerprints**.
@@ -26,7 +28,7 @@ PRISM/
 ├── finetune_single.py
 ├── finetune_pair.py
 ├── finetune_mix.py
-├── requriements.txt          # Existing dependency-file name
+├── requirements.txt          # Python dependencies
 └── README.md
 ```
 
@@ -42,7 +44,7 @@ python -m pip install torch==2.4.0 torchvision==0.19.0 torchaudio==2.4.0 --index
 python -m pip install -r requirements.txt --extra-index-url https://download.pytorch.org/whl/cu118
 ```
 
-The CUDA wheel command follows the [PyTorch installation instructions for version 2.4.0](https://pytorch.org/get-started/previous-versions/#v240). T
+The CUDA wheel command follows the [PyTorch installation instructions for version 2.4.0](https://pytorch.org/get-started/previous-versions/#v240).
 
 The local `chemprop/` directory is part of the implementation; installing a separate Chemprop release does not replace it.
 
@@ -52,7 +54,7 @@ See [data/README.md](data/README.md) for the file inventory, column definitions,
 
 ### Pretraining
 
-`data/zinc15_250K.csv` contains a `smiles` column. VSA descriptors and molecular fingerprints are computed from molecular structures during preprocessing and pretraining; no downstream property labels are required for this stage.
+`data/zinc15_250K.csv` contains a `smiles` column. The preprocessing step computes the VSA descriptors and Morgan fingerprints from the molecular structures. Pretraining needs no downstream labels.
 
 ### Single-molecule tasks
 
@@ -101,7 +103,25 @@ Global molecular features are **disabled by default** in pretraining and downstr
 
 To enable the optional eight global descriptors, pass `--use_global_features` to pretraining and downstream commands. Their 32-dimensional encoder output is included in the saved architecture, and downstream fusion uses the resulting embedding width automatically. Loading a global-feature checkpoint without this flag raises an error. The same flag also enables global features in downstream fusion where applicable.
 
-Checkpoints include the encoder configuration and are loaded strictly. Do not bypass architecture mismatches with `strict=False`. `--emb_dim` is retained in downstream CLIs for compatibility, but the actual width is read from the checkpoints.
+## High-performance training
+
+All four training scripts use packed molecular graphs by default. The first pretraining command builds a local cache of atom and bond features, neighbor indices and chemical priors. The other three commands reuse those files. Only static inputs go into the cache. Each training step recomputes the learned representations and their gradients for trainable encoders.
+
+- **Pretraining** loads the selected prior and packed graph tensors into GPU memory when space permits. It computes pairwise similarities in each batch, including Tanimoto similarity for Morgan fingerprints. Each run uses a seeded 80/20 train/validation split and up to 64 nearest neighbors per molecule for the prior distribution.
+- **Message passing** uses the symmetry of the molecular adjacency matrix. For atom messages, the backward pass sums gradients from neighboring atoms directly, avoiding repeated writes to a shared padding index.
+- **Fine-tuning** evaluates compatible atom-message branches together using batched matrix multiplication. Repeated molecules share input features while each observation keeps its own target, temperature and composition.
+- **Numerics** use BF16 for encoder operations on supported NVIDIA GPUs and FP32 on CPUs or other CUDA devices. Pooling, distance calculations, the alignment loss and prediction heads use FP32. CUDA training uses fused Adam.
+
+The default ZINC250k cache needs about 3.5 GB of disk space. Its keys depend on the ordered input SMILES, feature code, RDKit version and graph options. Keep the cache local. Changing the input or options can create additional files.
+
+| Pretraining option | Default | When to change it |
+| --- | --- | --- |
+| `--cache_dir` | `.prism_cache` | Choose a writable drive with enough free space. |
+| `--workers` | Up to 4 | Set to 1 to prepare features in the main process. |
+| `--cache_device` | `auto` | Use `cpu` to keep the full cache in host memory and move only the current batch to the model device. Use `device` to force the model device. |
+| `--precision` | `auto` | Use `fp32` to disable BF16 during pretraining. |
+
+Automatic placement leaves at least 2 GiB of reported free GPU memory for training when estimating whether the graph store fits. If training runs out of GPU memory, try `--cache_device cpu` first. Reducing `--batch_size` also changes the set of candidate neighbors.
 
 ## 1. Prior-specific pretraining
 
@@ -242,7 +262,7 @@ The scripts use different arguments for repeated runs:
 
 Summary standard deviations use `ddof=0`; RMSE is computed for each run before averaging across runs. Retain the data version, split assignments, exact command, checkpoint configuration, and per-run predictions for each reported experiment. Use the same test records and predictions when computing multiple metrics for a run. A seed alone does not specify a split independently of data ordering and preprocessing.
 
-Generated checkpoints and training outputs can remain local and should be excluded from version control through `.gitignore`. The absence of distributed checkpoints does not remove the need to save and load local checkpoints between training stages.
+Training creates local checkpoints and run outputs. The default cache, checkpoint and results directories are excluded from Git.
 
 To inspect all supported options:
 
@@ -262,12 +282,7 @@ Run the focused regression checks from the repository root:
 python -m unittest discover -s tests -v
 ```
 
-The checks cover checkpoint reconstruction, opt-in global features, graph padding,
-solute-group splits, and fusion-only warm starts. Small CPU runs have also exercised
-all four pretraining branches, both single-molecule task types, pure-solvent training,
-and both mixed-solvent split protocols, with and without global features. These are
-implementation checks, not a full rerun of the paper experiments. CPU validation used
-Python 3.12, PyTorch 2.4.1, PyTorch Geometric 2.6.1, and RDKit 2025.3.6.
+The tests cover graph packing, neighbor gradients, all four chemical priors, independent branch parameters, repeated observations, solute grouping, and fusion-only warm starts. The CUDA test runs when a GPU is available.
 
 ## Acknowledgments
 

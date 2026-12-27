@@ -12,7 +12,7 @@ For installation and training commands, see the [repository README](../README.md
 | --- | ---: | --- | --- |
 | `zinc15_250K.csv` | 250,000 | `smiles` | Unlabeled molecular pretraining |
 
-This is the ZINC250k subset supplied with PRISM. `pretrain.py` computes VSA descriptors and molecular fingerprints from the SMILES strings; a separate descriptor CSV is not required. The pretraining loader skips failed descriptor calculations and filters graphs with no atoms or bonds.
+This is the ZINC250k subset supplied with PRISM. `pretrain.py` computes VSA descriptors and Morgan fingerprints once per input shard and stores them with the molecular graph features. The four priors share the [local cache](../README.md#high-performance-training). The pretraining loader skips failed descriptor calculations and filters graphs with no atoms or bonds.
 
 ### Single-molecule benchmarks
 

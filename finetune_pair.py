@@ -26,7 +26,7 @@ from rdkit import Chem
 from sklearn.model_selection import GroupShuffleSplit
 
 # ---------- external project modules ----------
-from model.getdata import smiles2graph
+from model.packed import graph_rows, collate_graphs, encode_many
 from model.fusion import make_fusion
 from model.checkpoints import load_encoders, encoder_output_dim
 
@@ -136,7 +136,7 @@ def _resolve_col(df: pd.DataFrame, name: str, fallback: Optional[List[str]] = No
     raise KeyError(f"Column {name} not found in {df.columns}")
 
 
-def _smiles_graph_inputs_from_csv(csv_path: str):
+def _smiles_graph_inputs_from_csv(csv_path: str, use_global_features=False):
     """
     Read a solvation CSV and convert solute / solvent SMILES to graph objects.
 
@@ -168,11 +168,9 @@ def _smiles_graph_inputs_from_csv(csv_path: str):
     solute = df[solute_col].astype(str).tolist()
     solvent = df[solvent_col].astype(str).tolist()
 
-    # We pass both y and T to smiles2graph; y typically becomes Data.y
-    # and T may be stored in global features (depending on implementation).
-    d1 = smiles2graph(solute, y=y, properties=T)
-    d2 = smiles2graph(solvent, y=y, properties=T)
-    return d1, d2, y, T
+    # Labels and temperatures stay at the observation level.
+    return (graph_rows(solute, device, globals_on=use_global_features),
+            graph_rows(solvent, device, globals_on=use_global_features), y, T)
 
 
 # ================== dataset classes & loaders ==================
@@ -205,8 +203,8 @@ def collate_pair(batch):
         - converts temperatures and labels into tensors.
     """
     sol, solv, temps, labels = zip(*batch)
-    b1 = Batch.from_data_list(list(sol))
-    b2 = Batch.from_data_list(list(solv))
+    b1 = collate_graphs(sol)
+    b2 = collate_graphs(solv)
     temps = torch.tensor(temps, dtype=torch.float32).view(-1, 1)
     labels = torch.tensor(labels, dtype=torch.float32).view(-1, 1)
     return b1, b2, temps, labels
@@ -217,11 +215,16 @@ def data_builder(d1, d2, y, T, batch_size=64, seed=42, val_ratio=0.05, split_pat
     if not (len(d1) == len(d2) == len(y) == len(T)):
         raise ValueError("Graph, target, and temperature rows are not aligned.")
     groups = []
+    canonical = {}
     for graph in d1:
+        if graph.smiles in canonical:
+            groups.append(canonical[graph.smiles])
+            continue
         mol = Chem.MolFromSmiles(graph.smiles)
         if mol is None:
             raise ValueError(f"Invalid solute SMILES: {graph.smiles!r}")
-        groups.append(Chem.MolToSmiles(mol, canonical=True, isomericSmiles=True))
+        canonical[graph.smiles] = Chem.MolToSmiles(mol, canonical=True, isomericSmiles=True)
+        groups.append(canonical[graph.smiles])
     if len(set(groups)) < 2:
         raise ValueError("At least two distinct solutes are needed for train/validation splitting.")
     splitter = GroupShuffleSplit(n_splits=1, test_size=val_ratio, random_state=seed)
@@ -239,7 +242,7 @@ def data_builder(d1, d2, y, T, batch_size=64, seed=42, val_ratio=0.05, split_pat
     return loader(train_idx, True), loader(val_idx, False)
 
 
-def make_full_test_loader(csv_path: str, batch_size: int = 64) -> DataLoader:
+def make_full_test_loader(csv_path: str, batch_size: int = 64, use_global_features=False) -> DataLoader:
     """
     Build a test DataLoader from a CSV, without splitting.
 
@@ -254,7 +257,7 @@ def make_full_test_loader(csv_path: str, batch_size: int = 64) -> DataLoader:
     DataLoader
         Test loader over the full dataset.
     """
-    d1, d2, y, T = _smiles_graph_inputs_from_csv(csv_path)
+    d1, d2, y, T = _smiles_graph_inputs_from_csv(csv_path, use_global_features)
     ds = PairDataset(d1, d2, T, y)
     return DataLoader(ds, batch_size=batch_size, shuffle=False, collate_fn=collate_pair)
 
@@ -282,7 +285,7 @@ def _stack_encode(encs: List[nn.Module], batch: Batch) -> torch.Tensor:
     embs : torch.Tensor
         Shape: [batch_size, num_encoders, emb_dim]
     """
-    return torch.stack([enc(batch) for enc in encs], dim=1)
+    return encode_many(encs, batch)
 
 
 class TempPairMLP(nn.Module):
@@ -425,7 +428,8 @@ def train_one(
     float
         Best validation RMSE observed during training.
     """
-    opt = optim.Adam(model.parameters(), lr=LEARNING_RATE, weight_decay=weight_decay)
+    opt = optim.Adam(model.parameters(), lr=LEARNING_RATE, weight_decay=weight_decay,
+                     fused=device.type == "cuda")
     sched = optim.lr_scheduler.ReduceLROnPlateau(
         opt,
         mode="min",
@@ -448,12 +452,12 @@ def train_one(
 
             p, _, _ = model(s, v, t)
             loss = rmse_tensor(p, y)
-            opt.zero_grad()
+            opt.zero_grad(set_to_none=True)
             loss.backward()
             opt.step()
-            total += loss.item()
+            total += loss.detach()
 
-        tr_rmse = total / max(1, len(tr_loader))
+        tr_rmse = float(total) / max(1, len(tr_loader))
 
         # validation
         model.eval()
@@ -466,8 +470,8 @@ def train_one(
                 y = y.view(-1).to(device)
 
                 p, _, _ = model(s, v, t)
-                preds.append(p.cpu())
-                labs.append(y.cpu())
+                preds.append(p)
+                labs.append(y)
 
         if preds:
             preds_cat = torch.cat(preds)
@@ -525,14 +529,14 @@ def test_loader_metrics(
             y = y.view(-1).to(device)
 
             p, _, _ = model(s, v, t)
-            preds.append(p.cpu().numpy())
-            labs.append(y.cpu().numpy())
+            preds.append(p)
+            labs.append(y)
 
     if not preds:
         return float("inf"), 0.0
 
-    preds_np = np.concatenate(preds)
-    labs_np = np.concatenate(labs)
+    preds_np = torch.cat(preds).cpu().numpy()
+    labs_np = torch.cat(labs).cpu().numpy()
 
     mse_val = float(mse(torch.tensor(preds_np), torch.tensor(labs_np)).item())
     pct1 = pct_within_1_np(preds_np, labs_np)
@@ -765,12 +769,14 @@ def main():
     base_dataset_name = os.path.splitext(os.path.basename(args.train_csv))[0]
     exp_tag = args.exp_name if args.exp_name else base_dataset_name
 
+    d1, d2, y, T = _smiles_graph_inputs_from_csv(args.train_csv, args.use_global_features)
+    test_loaders = {path: make_full_test_loader(path, args.batch_size, args.use_global_features)
+                    for path in test_csvs}
     for seed in seeds:
         print(f"\n===== Seed {seed} =====")
         set_global_seed(seed)
 
         # Build train / val from training CSV
-        d1, d2, y, T = _smiles_graph_inputs_from_csv(args.train_csv)
         run_dir = os.path.join(args.out_dir, f"seed{seed}")
         ensure_dir(run_dir)
         tr_loader, va_loader = data_builder(
@@ -830,7 +836,7 @@ def main():
 
         # Test on each external test CSV
         for csv_path, alias in zip(test_csvs, test_aliases):
-            te_loader = make_full_test_loader(csv_path, batch_size=args.batch_size)
+            te_loader = test_loaders[csv_path]
             mse_val, pct1 = test_loader_metrics(model, te_loader)
             test_mse[alias].append(mse_val)
             test_pct1[alias].append(pct1)

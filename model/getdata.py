@@ -1,70 +1,14 @@
-import enum
-if not hasattr(enum, 'StrEnum'):
-    from enum import Enum
-    class StrEnum(str, Enum):
-        pass
-    enum.StrEnum = StrEnum
-
 import torch
-from torch.utils.data import Dataset, DataLoader
 from rdkit import Chem
-from rdkit.Chem import Descriptors, Draw
+from rdkit.Chem import Descriptors
 import numpy as np
-import pandas as pd
-from torch_geometric.data import Data, Batch
-from sklearn.manifold import TSNE
-import matplotlib.pyplot as plt
-from matplotlib.offsetbox import AnnotationBbox, OffsetImage
+from torch_geometric.data import Data
 
 from model.atom import get_multi_hot_atom_featurizer
 from model.bond import MultiHotBondFeaturizer
+from model.graph_features import global_features as get_global_features
 
-def get_global_features(mol):
-    """
-    Extract global molecular features from an RDKit mol object.
 
-    Parameters:
-    -----------
-    mol : rdkit.Chem.rdchem.Mol
-        RDKit molecule object
-
-    Returns:
-    --------
-    np.ndarray
-        Array of molecular descriptors
-    """
-    from rdkit.Chem import Descriptors, Lipinski
-
-    if mol is None:
-        return None
-
-    try:
-        features = []
-        # Physical properties
-        features.append(Descriptors.MolWt(mol))  # Molecular weight
-        features.append(Descriptors.MolLogP(mol))  # LogP
-        features.append(Descriptors.TPSA(mol))  # Topological polar surface area
-
-        # Hydrogen bonding
-        features.append(Lipinski.NumHDonors(mol))  # Number of H-bond donors
-        features.append(Lipinski.NumHAcceptors(mol))  # Number of H-bond acceptors
-
-        # Structural features
-        features.append(Lipinski.NumRotatableBonds(mol))  # Number of rotatable bonds
-        features.append(Descriptors.NumAromaticRings(mol))  # Number of aromatic rings
-        features.append(Descriptors.NumAliphaticRings(mol))  # Number of aliphatic rings
-
-        # Complexity and drug-likeness
-        # features.append(Descriptors.FractionCSP3(mol))  # Fraction of sp3 hybridized carbons
-        # features.append(Descriptors.NumHeteroatoms(mol))  # Number of heteroatoms
-
-        return np.array(features, dtype=np.float32)
-
-    except Exception as e:
-        print(f"Error calculating descriptors for molecule: {e}")
-        # Return zeros array with expected length if calculation fails
-        return np.zeros(8, dtype=np.float32)
-    
 def calculate_vsa_vectors(smiles, vsa_type='smr'):
     """Compute SMR_VSA1-10, SlogP_VSA1-10, PEOE_VSA1-14 vectors and return as numpy array."""
     mol = Chem.MolFromSmiles(smiles)

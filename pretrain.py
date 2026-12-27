@@ -11,291 +11,63 @@ import random
 import json
 import csv
 import time
-from typing import Dict, Any, Iterable, Tuple, Optional, List
+from typing import Optional
 
 import numpy as np
 import pandas as pd
 import torch
 import matplotlib.pyplot as plt
 from tqdm import tqdm
-from types import MethodType
 import argparse
 
-from torch.utils.data import DataLoader as TorchDataLoader, random_split
+from torch.utils.data import DataLoader, random_split
 
-# Project-specific imports (adjust paths according to your repository layout)
-from rdkit import Chem
-from rdkit.Chem import Descriptors
-
-from model.getdata import smiles2graph
+from model.graph_features import ATOM, BOND, prepare_shards
+from model.packed import GraphStore, use_bf16
 from model.mpn_vas_st import GNNModelWithNewLoss
 
 
-# =============================================================================
-# Dataset utilities
-# =============================================================================
-
-class FilterEmptyGraphs(torch.utils.data.Dataset):
-    """
-    Torch Dataset wrapper that filters out graphs with:
-      - no node features (x is None or has 0 rows), or
-      - no edges (edge_index is None or has 0 columns).
-
-    This is useful when graph construction can occasionally fail or
-    produce empty graphs that would break the training loop.
-    """
-    def __init__(self, dataset: Iterable):
-        self.filtered_dataset: List[Any] = [
-            d for d in dataset
-            if getattr(d, "x", None) is not None and d.x.size(0) > 0
-            and getattr(d, "edge_index", None) is not None and d.edge_index.size(1) > 0
-        ]
-
-    def __len__(self) -> int:
-        return len(self.filtered_dataset)
-
-    def __getitem__(self, idx: int) -> Any:
-        return self.filtered_dataset[idx]
+def load_corpus(args, prior):
+    frame = pd.read_csv(args.data_csv)
+    col = next((c for c in ("smiles", "SMILES") if c in frame), None)
+    if col is None:
+        raise ValueError("Expected a smiles or SMILES column.")
+    bonds = args.message_type == "bond"
+    shards = prepare_shards(frame[col].tolist(), args.cache_dir, globals_on=args.use_global_features,
+                            bonds=bonds, workers=args.workers)
+    store = GraphStore(shards, args.device, prior=prior, globals_on=args.use_global_features,
+                       bonds=bonds, storage=args.cache_device)
+    print(f"[data] read {len(frame)} rows, filtered {len(frame) - len(store)}")
+    return store
 
 
-def calculate_vsa_vectors(smiles: str):
-    """
-    Compute three types of VSA descriptor vectors for a given SMILES.
-
-    Returns
-    -------
-    smr : List[float] or None
-        SMR_VSA1-10 values.
-    slogp : List[float] or None
-        SlogP_VSA1-10 values.
-    peoe : List[float] or None
-        PEOE_VSA1-14 values.
-
-    If the SMILES cannot be parsed or any descriptor evaluation fails,
-    (None, None, None) is returned and the molecule should be skipped.
-    """
-    mol = Chem.MolFromSmiles(smiles)
-    if mol is None:
-        return None, None, None
-
-    try:
-        smr = [float(getattr(Descriptors, f"SMR_VSA{i}")(mol)) for i in range(1, 11)]
-        slogp = [float(getattr(Descriptors, f"SlogP_VSA{i}")(mol)) for i in range(1, 11)]
-        peoe = [float(getattr(Descriptors, f"PEOE_VSA{i}")(mol)) for i in range(1, 15)]
-        return smr, slogp, peoe
-    except Exception:
-        # Any failure in descriptor computation leads to dropping this molecule.
-        return None, None, None
-
-
-def load_graph_dataset_with_vsa(csv_path: str):
-    """
-    Load a CSV file with a 'smiles' column and build a list of graph objects
-    with associated VSA-based properties.
-
-    Parameters
-    ----------
-    csv_path : str
-        Path to the input CSV file. The file must contain a column
-        named 'smiles' or 'SMILES'.
-
-    Returns
-    -------
-    data_list : List[torch_geometric.data.Data]
-        List of graph objects created by `smiles2graph`.
-    """
-    if not os.path.exists(csv_path):
-        raise FileNotFoundError(f"Input CSV not found: {csv_path}")
-
-    df = pd.read_csv(csv_path)
-
-    # Be robust to 'smiles' vs 'SMILES'
-    smiles_col = None
-    for cand in ["smiles", "SMILES"]:
-        if cand in df.columns:
-            smiles_col = cand
-            break
-    if smiles_col is None:
-        raise ValueError("Input CSV must contain a 'smiles' or 'SMILES' column.")
-
-    smiles_list: List[str] = []
-    properties: List[Tuple[List[float], List[float], List[float]]] = []
-
-    n_total = len(df)
-    n_failed = 0
-
-    print(f"[data] Reading SMILES and computing VSA descriptors from: {csv_path}")
-    for smi in tqdm(df[smiles_col].tolist(), desc="Computing VSA descriptors"):
-        smr, slogp, peoe = calculate_vsa_vectors(smi)
-        if smr is None:
-            n_failed += 1
-            continue
-        smiles_list.append(smi)
-        properties.append((smr, slogp, peoe))
-
-    print(f"[data] Total rows: {n_total}, valid molecules: {len(smiles_list)}, "
-          f"failed VSA computations: {n_failed}")
-
-    # Convert SMILES + properties to graph data using your project utility
-    data_list = smiles2graph(smiles_list, properties=properties)
-    print(f"[data] Constructed {len(data_list)} graph objects.")
-
-    if not data_list:
-        raise RuntimeError("No valid graph data was constructed. "
-                           "Check input file and descriptor computation.")
-
-    print("[data] Example Data object:", data_list[0])
-    return data_list
-
-
-# =============================================================================
-# Monkey-patch: enable tau_phys logging (no changes to model file)
-# =============================================================================
-
-def enable_tau_logging(model):
-    """
-    Enable per-epoch tau_phys statistics logging on the given model instance.
-
-    This function assumes the model class defines a method:
-        _soft_targets_from_distance(self, D, *args, **kwargs)
-    which returns a tuple (Y, tau_val), where tau_val is a scalar tensor
-    (or a Python float) representing the physical temperature parameter.
-
-    At runtime, we:
-      1. Wrap `_soft_targets_from_distance` to record all tau_val values
-         into `model._epoch_tau_phys_samples`.
-      2. Attach two helper hooks to the instance:
-           - model.begin_epoch()
-           - model.end_epoch_stats()
-         which respectively reset and summarize the collected tau_phys values.
-    """
-    if not hasattr(model.__class__, "_soft_targets_from_distance"):
-        print("[warn] model class has no _soft_targets_from_distance; "
-              "tau_phys logging disabled.")
-        return
-
-    model._epoch_tau_phys_samples = []
-    model._tau_phys_epoch_stats = []
-
-    # Unbound original method from the class, so we can re-bind it with extra logic
-    orig_unbound = model.__class__._soft_targets_from_distance
-
-    def _wrapped_soft_targets_from_distance(self, D, *args, **kwargs):
-        """
-        Wrapper that forwards to the original method and records tau_phys
-        for each call during the current epoch.
-        """
-        Y, tau_val = orig_unbound(self, D, *args, **kwargs)
-        try:
-            # tau_val may be a tensor; we try our best to get a Python float
-            v = float(getattr(tau_val, "detach", lambda: tau_val)().item())
-        except Exception:
-            v = float(tau_val)
-        self._epoch_tau_phys_samples.append(v)
-        return Y, tau_val
-
-    # Bind wrapper to the instance
-    model._soft_targets_from_distance = MethodType(_wrapped_soft_targets_from_distance, model)
-
-    def _begin_epoch(self):
-        """Reset tau_phys samples at the beginning of each epoch."""
-        self._epoch_tau_phys_samples = []
-
-    def _end_epoch_stats(self) -> Dict[str, float]:
-        """
-        Aggregate tau_phys samples into summary statistics and store them
-        in `model._tau_phys_epoch_stats`.
-        """
-        arr = self._epoch_tau_phys_samples or []
-        if not arr:
-            stats = dict(
-                tau_phys_mean=float("nan"),
-                tau_phys_median=float("nan"),
-                tau_phys_min=float("nan"),
-                tau_phys_max=float("nan"),
-                tau_phys_count=0.0,
-            )
-        else:
-            t = torch.tensor(arr, dtype=torch.float32)
-            stats = dict(
-                tau_phys_mean=float(t.mean().item()),
-                tau_phys_median=float(t.median().item()),
-                tau_phys_min=float(t.min().item()),
-                tau_phys_max=float(t.max().item()),
-                tau_phys_count=float(t.numel()),
-            )
-        model._tau_phys_epoch_stats.append(stats)
-        return stats
-
-    model.begin_epoch = MethodType(_begin_epoch, model)
-    model.end_epoch_stats = MethodType(_end_epoch_stats, model)
-
-
-# =============================================================================
-# Training loop
-# =============================================================================
-
-def train_with_list_batches(
+def train_packed(
     model,
-    data_list,
+    store,
     save_path: str,
-    num_epochs: int = 1000,
+    num_epochs: int = 100,
     lr: float = 5e-5,
     weight_decay: float = 1e-4,
     patience: int = 50,
-    batch_size: int = 128,
+    batch_size: int = 512,
     best_val_loss_all: float = float("inf"),
     exp_name: Optional[str] = None,
     seed: int = 42,
 ) -> float:
-    """
-    Train a single model instance on a (train, val) split of the given data list.
-
-    Notes
-    -----
-    - This function assumes that `model.get_loss(batch)` is defined and returns
-      a scalar loss tensor.
-    - `batch` is a list of PyG Data objects (we keep the list structure and let
-      the model handle batching internally).
-    - The model itself is responsible for moving data to devices (CPU/GPU).
-
-    Parameters
-    ----------
-    model : nn.Module
-        A model instance with a `get_loss` method.
-    data_list : List[torch_geometric.data.Data]
-        Full dataset as a list of graph objects.
-    save_path : str
-        Directory where all artifacts of this run will be stored.
-    num_epochs : int, optional
-        Maximum number of training epochs.
-    lr : float, optional
-        Initial learning rate.
-    weight_decay : float, optional
-        Weight decay for the Adam optimizer.
-    patience : int, optional
-        Early stopping patience in epochs.
-    batch_size : int, optional
-        Batch size (in terms of number of Data objects).
-    best_val_loss_all : float, optional
-        Global threshold for saving the best model. If you only have one run,
-        just leave it at +inf.
-    exp_name : str, optional
-        Optional tag for this experiment, stored in config.json.
-
-    Returns
-    -------
-    best_val_loss : float
-        Best validation loss achieved during training.
-    """
+    """Train one prior using a seeded split of valid input rows."""
+    if batch_size < 2 or num_epochs < 1:
+        raise ValueError("Use batch_size >= 2 and num_epochs >= 1.")
     print(f"[train] Saving artifacts to: {save_path}")
     os.makedirs(save_path, exist_ok=True)
 
-    # Persist one-off config (includes tau & tau_phys_scale if present)
+    model.batch_size = batch_size
     config = {
         "exp_name": exp_name or "",
         "seed": seed,
         "encoder_config": model.encoder_config(),
+        "precision": "bf16" if getattr(model, "amp", True) and use_bf16(model.device) else "fp32",
+        "graph_device": str(store.device),
+        "valid_rows": len(store),
         "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
         "num_epochs": num_epochs,
         "lr": lr,
@@ -303,9 +75,7 @@ def train_with_list_batches(
         "patience": patience,
         "batch_size": batch_size,
         "tau": float(getattr(model, "tau", 0.1)),
-        "tau_phys": None
-        if getattr(model, "tau_phys", None) is None
-        else float(model.tau_phys),
+        "tau_phys": model.tau_physical,
         "tau_phys_scale": float(getattr(model, "tau_phys_scale", 0.5)),
         "property_index": getattr(model, "property_index", None),
         "hidden_dim": getattr(model, "hidden_dim", None),
@@ -316,7 +86,7 @@ def train_with_list_batches(
         json.dump(config, f, ensure_ascii=False, indent=2)
 
     # Dataset & loaders
-    ds = FilterEmptyGraphs(data_list)
+    ds = range(len(store))
     n_train = int(0.8 * len(ds))
     if n_train < 2 or len(ds) - n_train < 2:
         raise ValueError("Pretraining needs at least two graphs in both train and validation sets.")
@@ -325,19 +95,21 @@ def train_with_list_batches(
     )
     split_rows = [(i, "train") for i in train_set.indices] + [(i, "val") for i in val_set.indices]
     pd.DataFrame([
-        {"graph_index": i, "smiles": ds[i].smiles, "split": split} for i, split in split_rows
+        {"graph_index": i, "smiles": store.smiles[i], "split": split} for i, split in split_rows
     ]).sort_values("graph_index").to_csv(os.path.join(save_path, "split.csv"), index=False)
 
-    # Keep the structure as list[Data]; let the model handle batching
-    collate = lambda xs: xs
-    train_loader = TorchDataLoader(
-        train_set, batch_size=batch_size, shuffle=True, drop_last=False, collate_fn=collate
-    )
-    val_loader = TorchDataLoader(
-        val_set, batch_size=batch_size, shuffle=False, drop_last=False, collate_fn=collate
-    )
+    # DataLoader shuffles only integer IDs. A final singleton has no possible
+    # neighbor, so include it in the preceding batch rather than discard a row.
+    def batches(subset, shuffle):
+        loader = DataLoader(subset, batch_size=batch_size, shuffle=shuffle, collate_fn=list)
+        iterator = iter(loader)
+        for i, ids in enumerate(iterator):
+            if len(subset) % batch_size == 1 and i == len(loader) - 2:
+                ids.extend(next(iterator))
+            yield store.batch(ids).to(model.device)
 
-    optimizer = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=weight_decay)
+    optimizer = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=weight_decay,
+                                 fused=model.device.type == "cuda")
     scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
         optimizer, patience=max(patience // 2, 1)
     )
@@ -358,74 +130,48 @@ def train_with_list_batches(
         )
 
     for epoch in tqdm(range(1, num_epochs + 1), desc="Training"):
-        if hasattr(model, "begin_epoch"):
-            model.begin_epoch()
+        temperatures = []
 
-        # --------- train phase ---------
+        started = time.perf_counter()
         model.train()
-        total_loss, steps = 0.0, 0
-        for batch in train_loader:
-            optimizer.zero_grad()
+        losses = []
+        for batch in batches(train_set, True):
+            optimizer.zero_grad(set_to_none=True)
             loss = model.get_loss(batch)
-            if (not torch.isfinite(loss)) or (not loss.requires_grad):
-                continue
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
             optimizer.step()
-            total_loss += float(loss.detach())
-            steps += 1
-
-        if steps == 0:
-            raise RuntimeError("No valid pretraining updates; check batches and loss values.")
-        avg_train_loss = total_loss / steps
+            losses.append(loss.detach())
+            temperatures.append(model.last_teacher_tau)
+        avg_train_loss = torch.stack(losses).mean().item()
+        if not np.isfinite(avg_train_loss):
+            raise FloatingPointError(f"Non-finite training loss at epoch {epoch}")
         train_losses.append(avg_train_loss)
 
-        # --------- validation phase ---------
         model.eval()
-        val_loss, vsteps = 0.0, 0
         with torch.no_grad():
-            for batch in val_loader:
-                l = model.get_loss(batch)
-                if torch.isfinite(l):
-                    val_loss += float(l.item())
-                    vsteps += 1
-        if vsteps == 0:
-            raise RuntimeError("No finite validation losses.")
-        avg_val_loss = val_loss / vsteps
+            validation = []
+            for batch in batches(val_set, False):
+                validation.append(model.get_loss(batch))
+                temperatures.append(model.last_teacher_tau)
+        avg_val_loss = torch.stack(validation).mean().item()
+        if not np.isfinite(avg_val_loss):
+            raise FloatingPointError(f"Non-finite validation loss at epoch {epoch}")
         val_losses.append(avg_val_loss)
         scheduler.step(avg_val_loss)
         lr_now = optimizer.param_groups[0]["lr"]
 
-        # --------- tau_phys stats ---------
-        if hasattr(model, "end_epoch_stats"):
-            stats = model.end_epoch_stats()
-        else:
-            stats = dict(
-                tau_phys_mean=float("nan"),
-                tau_phys_median=float("nan"),
-                tau_phys_min=float("nan"),
-                tau_phys_max=float("nan"),
-                tau_phys_count=0.0,
-            )
-
+        # Read statistics back once per epoch.
+        tau = torch.stack(temperatures).float().cpu()
         with open(hist_csv, "a", newline="") as f:
             csv.writer(f).writerow([epoch, avg_train_loss, avg_val_loss, lr_now])
         with open(tau_csv, "a", newline="") as f:
-            csv.writer(f).writerow(
-                [
-                    epoch,
-                    stats["tau_phys_mean"],
-                    stats["tau_phys_median"],
-                    stats["tau_phys_min"],
-                    stats["tau_phys_max"],
-                    stats["tau_phys_count"],
-                ]
-            )
-
+            csv.writer(f).writerow([epoch, tau.mean().item(), tau.median().item(),
+                                    tau.min().item(), tau.max().item(), len(tau)])
         print(
-            f"Epoch {epoch}/{num_epochs} | "
+            f"Epoch {epoch}/{num_epochs} ({len(losses)} steps, {time.perf_counter()-started:.2f}s) | "
             f"Train {avg_train_loss:.4f} | Val {avg_val_loss:.4f} | "
-            f"LR {lr_now:.2e} | tau_phys(mean) {stats['tau_phys_mean']:.4g}"
+            f"LR {lr_now:.2e} | tau_phys(mean) {tau.mean().item():.4g}"
         )
 
         # --------- early stopping & best model saving ---------
@@ -450,18 +196,13 @@ def train_with_list_batches(
                 break
 
     # --------- plot training curve with baseline log N ---------
-    def avg_logN(dloader):
-        Ns = [max(len(batch) - 1, 1) for batch in dloader]
-        return float(np.log(np.mean(Ns))) if Ns else 0.0
+    def avg_logN(subset):
+        full, tail = divmod(len(subset), batch_size)
+        n_batches = full + int(tail > 1)
+        return float(np.log(len(subset) / n_batches - 1))
 
-    train_eval_loader = TorchDataLoader(
-        train_set, batch_size=batch_size, shuffle=False, collate_fn=collate
-    )
-    val_eval_loader = TorchDataLoader(
-        val_set, batch_size=batch_size, shuffle=False, collate_fn=collate
-    )
-    baseline_train = avg_logN(train_eval_loader)
-    baseline_val = avg_logN(val_eval_loader)
+    baseline_train = avg_logN(train_set)
+    baseline_val = avg_logN(val_set)
 
     if val_losses:
         plt.figure(figsize=(10, 5))
@@ -508,11 +249,8 @@ def build_model(
     save_path: str,
     atom_messages: bool = True,
 ):
-    """
-    Construct a fresh GNNModelWithNewLoss instance and attach tau-related
-    attributes as well as tau_phys logging hooks.
-    """
-    model = GNNModelWithNewLoss(
+    """Build one independent prior encoder."""
+    return GNNModelWithNewLoss(
         num_node_features=atom_dim,
         num_edge_features=bond_dim,
         num_global_features=num_global_features,
@@ -521,24 +259,9 @@ def build_model(
         dropout_rate=dropout_rate,
         property_index=property_index,  # 0, 1, 2, or None
         atom_messages=atom_messages,
-        save_path=save_path,
+        tau=tau,
+        tau_phys_scale=tau_phys_scale,
     )
-
-    # Optional support for multi-task setups in the original project.
-    if hasattr(model, "add_task"):
-        model.add_task(property_index=property_index, save_path=save_path)
-
-    # Attach tau-related attributes expected by the loss function and config logger.
-    model.tau = float(tau)
-    model.tau_phys_scale = float(tau_phys_scale)
-    # tau_phys itself is typically updated inside the model; we leave it as None
-    if not hasattr(model, "tau_phys"):
-        model.tau_phys = None
-
-    # Enable runtime logging of tau_phys statistics
-    enable_tau_logging(model)
-
-    return model
 
 
 def parse_args() -> argparse.Namespace:
@@ -639,6 +362,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--use_global_features", action="store_true", help="Opt in to global descriptor inputs; disabled by default.")
     parser.add_argument("--message_type", choices=["atom", "bond"], default="atom")
+    parser.add_argument("--cache_dir", default=".prism_cache")
+    parser.add_argument("--workers", type=int, default=min(4, os.cpu_count() or 1),
+                        help="CPU processes for uncached RDKit feature preparation.")
+    parser.add_argument("--cache_device", choices=("auto", "cpu", "device"), default="auto",
+                        help="Where to keep packed inputs. auto reserves 2 GiB for CUDA training.")
+    parser.add_argument("--precision", choices=("auto", "fp32"), default="auto",
+                        help="Use BF16 on supported CUDA devices or force FP32.")
     return parser.parse_args()
 
 
@@ -649,25 +379,22 @@ def main():
     torch.manual_seed(args.seed)
     torch.cuda.manual_seed_all(args.seed)
 
-    # Map property_index argument to an integer or None
+    # Map the prior name to the VSA index or the fingerprint path.
     if args.property_index.lower() in ["none", "-1"]:
         property_index = None
     else:
         property_index = int(args.property_index)
 
-    # 1) Load graphs from the input CSV (with on-the-fly VSA computation)
-    data_list = load_graph_dataset_with_vsa(args.data_csv)
-
-    # 2) Infer feature dimensions from the first Data object
-    example = data_list[0]
-    atom_dim = example.x.shape[1]
-    bond_dim = example.edge_attr.shape[1] if getattr(example, "edge_attr", None) is not None else 0
-    num_global_features = int(example.global_features.shape[1]) if args.use_global_features else 0
+    if property_index not in (0, 1, 2, None):
+        raise ValueError("Choose a property index of 0, 1, 2 or none.")
+    store = load_corpus(args, property_index)
+    atom_dim, bond_dim = len(ATOM), len(BOND)
+    num_global_features = 8 if args.use_global_features else 0
 
     print(f"[info] atom_dim={atom_dim}, bond_dim={bond_dim}, "
           f"num_global_features={num_global_features}")
 
-    # 3) Build a fresh model
+    # Initialize one prior-specific encoder.
     model = build_model(
         atom_dim=atom_dim,
         bond_dim=bond_dim,
@@ -682,7 +409,7 @@ def main():
         atom_messages=args.message_type == "atom",
     ).to(torch.device(args.device))
 
-    # 4) Train the model
+    model.amp = args.precision == "auto"
     train_kwargs = dict(
         num_epochs=args.num_epochs,
         lr=args.lr,
@@ -694,9 +421,9 @@ def main():
         seed=args.seed,
     )
 
-    best_val_loss = train_with_list_batches(
+    best_val_loss = train_packed(
         model=model,
-        data_list=data_list,
+        store=store,
         save_path=args.save_dir,
         **train_kwargs,
     )
